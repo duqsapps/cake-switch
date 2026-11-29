@@ -61,7 +61,7 @@ The window shows one row per OpenWrt device, with **Name, IP address, User, Port
 - **Change an IP address (or anything else) at any time**: double-click the cell (or select it and press F2), type, and press Enter. The change is saved right away, and the device's status is re-read.
 - **Add device / Remove**: manage the list. Removing a device only removes it from the list; nothing changes on the device.
 - **On / Off** act on the selected row(s). Ctrl-click or Shift-click to switch several devices at once. Devices are contacted in parallel, so an offline AP doesn't hold up the others.
-- **Interface**: leave it empty to switch every SQM queue on that device together, e.g. the WAN queue and a backup link's queue (see *Backup internet link* below). Set it (e.g. `pppoe-wan` on the router, `br-lan` or `eth0` on an AP) to switch only that queue.
+- **Interface**: leave it empty to switch every SQM queue on that device together (the cell then shows them in grey, e.g. *all: lan1, usb0*), e.g. the WAN queue and a backup link's queue (see *Backup internet link* below). Set it (e.g. `pppoe-wan` on the router, `br-lan` or `eth0` on an AP) to switch only that queue.
 - **MIXED** in the Status column means some of the device's queues are enabled and others aren't (e.g. after a change in LuCI). Click On or Off to switch them all the same way.
 - Double-click a **Status** cell to see details (queues, interfaces, qdisc, errors).
 
