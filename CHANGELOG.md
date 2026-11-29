@@ -1,6 +1,16 @@
 # Changelog
 
-## 1.10.0 (2026-11-16)
+## 1.11.0 (2026-11-29)
+
+For a router with a backup internet link: a phone on USB tethering (netifd interface `phone`) with its own SQM queue.
+
+- **Internet badge** at the top of the window and in the tray tooltip: **Internet: WAN (lan1)** (green), **Internet: PHONE (usb0)** (amber) or **Internet: DOWN** (red), from the route the router uses to 1.1.1.1 and a ping. Hover it for details: *phone standby*, *phone not connected* or *watchdog failover active*. The details also show the last `phone-failover` log lines. A router with a backup link is re-checked every 30 s even when *Check for changes* is off or slower, so a failover shows up without clicking Refresh.
+- **Phone status** button (and tray menu item) that opens `http://<router>/phone.html`, with a line next to it from `/cgi-bin/phonestat`: battery %, trend, temperature, in orange when the battery is hot (43 °C or more) or below 20 % and not charging. Only shown for a device that has that page.
+- New **MIXED** state when some SQM queues are enabled and others aren't (e.g. after a change in LuCI). One click of On or Off brings them into line.
+- The phone's queue while the phone is unplugged shows as *phone: not connected* in the details, not as a problem; CAKE still counts as ON.
+- Unchanged: with an empty Interface, On and Off switch all SQM queues of the device together (here lan1 and the phone).
+
+## 1.10.0 (2026-11-16, not released separately: included in 1.11.0)
 
 - New **Agent flowtable** column next to **Global flow offloading**, for a router with an "agent flowtable" (`ft_agent`, set up via the fw4 include `firewall.agent_offload`): **active** (bold green), *not needed*, **NOT loaded** (orange) or **conflict** (red); hover it for the full text. It's read after the firewall reload, so it's up to date after every On/Off. The column only appears when a device has it.
 - The flow offloading column is now called **Global flow offloading** and shows hardware offloading as **hw** (bold green) instead of "sw + hw". OpenWrt needs the software option on for hardware offloading to work, so both on means hardware offloading; the hardware option alone shows as "off (hw needs sw)". The column shows only the current setting, no longer "(... on without CAKE)"; the details still show what is restored when CAKE is turned off.

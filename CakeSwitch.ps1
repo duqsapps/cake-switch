@@ -48,7 +48,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # The one place the version is set; the installer (installer/CakeSwitch.nsi) reads it from here.
-$AppVersion = '1.10.0'
+$AppVersion = '1.11.0'
 $ScriptPath = $PSCommandPath
 # Not a param() default: with [CmdletBinding()], Windows PowerShell 5.1 leaves $PSScriptRoot empty there.
 # The setup program installs a CakeSwitch.installed marker: Program Files isn't writable, so the
@@ -167,6 +167,11 @@ function Get-SshArgs($d) {
 #          /etc/agent-offload.sh, which loads the hardware-offload flowtable ft_agent for LAN <-> agent
 #          subnet traffic while global offloading is off; loaded = ft_agent exists, globalft = fw4's own
 #          flowtable ft exists. Printed last, after any firewall reload above has finished.)
+#   UPLINK <dev> <failover 0|1> <phone up true|false> <ping ok 0|1> <phone device>
+#         (only on a router with a backup WAN interface "phone", e.g. a phone on USB tethering:
+#          dev = the device the route to 1.1.1.1 uses (lan1 = WAN, usb0 = phone, '-' = no route);
+#          failover = the failover watchdog's "default ... metric 5" route exists; ping = 1.1.1.1 answers)
+#   PFLOG <line>   the last lines of "logread -e phone-failover" (same routers)
 #   ERROR <message>
 # Flow offloading bypasses the qdiscs, so CAKE can't shape that traffic. Turning CAKE on saves the
 # offloading settings in /etc/cake-switch.offload on the device and turns both off; turning CAKE off
@@ -271,6 +276,16 @@ if uci -q get firewall.agent_offload >/dev/null 2>&1 && [ -f /etc/agent-offload.
     ag=0; nft list flowtable inet fw4 ft >/dev/null 2>&1 && ag=1
     echo "AGENTFT 1 $al $ag"
 fi
+if uci -q get network.phone >/dev/null 2>&1; then
+    dev=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    f5=0; ip route show default metric 5 2>/dev/null | grep -q . && f5=1
+    pu=$(ifstatus phone 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null); [ -n "$pu" ] || pu=false
+    net=1; ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || net=0
+    pd=$(uci -q get network.phone.device)
+    [ -n "$pd" ] || pd=$(ifstatus phone 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+    echo "UPLINK ${dev:--} $f5 $pu $net ${pd:--}"
+    logread -e phone-failover 2>/dev/null | tail -n 3 | sed 's/^/PFLOG /'
+fi
 '@
 
 # --- running it: jobs are started without waiting, so several devices are handled in parallel ---
@@ -318,7 +333,7 @@ function Test-CakeJobDone($job) {
 
 function Complete-CakeJob($job) {
     $d = $job.Device
-    $result = [pscustomobject]@{ Device = $d; Active = $false; Enabled = $false; Queues = @(); Offload = $null; Steering = $null; AgentFt = $null; Error = $job.Error }
+    $result = [pscustomobject]@{ Device = $d; Active = $false; Enabled = $false; Queues = @(); Offload = $null; Steering = $null; AgentFt = $null; Uplink = $null; PhoneLog = @(); Error = $job.Error }
     if (-not $job.Process) { return $result }
     $p = $job.Process
     if (-not $p.HasExited) {
@@ -331,6 +346,7 @@ function Complete-CakeJob($job) {
     $err = $job.Err.Result.Trim()
 
     foreach ($line in ($out -split "`n")) {
+        if ($line -match '^PFLOG (.*)$') { $result.PhoneLog += $Matches[1].Trim(); continue }
         $f = $line.Trim() -split '\s+'
         switch ($f[0]) {
             'QUEUE' {
@@ -352,6 +368,12 @@ function Complete-CakeJob($job) {
             }
             'AGENTFT' {
                 if ($f.Count -ge 4 -and $f[1] -eq '1') { $result.AgentFt = [pscustomobject]@{ Loaded = ($f[2] -eq '1'); GlobalFt = ($f[3] -eq '1') } }
+            }
+            'UPLINK' {
+                if ($f.Count -ge 5) {
+                    $pd = if ($f.Count -ge 6 -and $f[5] -ne '-') { $f[5] } else { '' }
+                    $result.Uplink = [pscustomobject]@{ Dev = $f[1]; Failover = ($f[2] -eq '1'); PhoneUp = ($f[3] -eq 'true'); Net = ($f[4] -eq '1'); PhoneDev = $pd }
+                }
             }
             'STEER' {
                 $cpus = 0; if ($f.Count -gt 2) { [void][int]::TryParse($f[2], [ref]$cpus) }
@@ -377,8 +399,13 @@ function Complete-CakeJob($job) {
     return $result
 }
 
+# Mixed = some of the switched queues are enabled and some aren't (e.g. after a change in LuCI):
+# one click of On or Off brings them into line. A queue that is enabled but not active because its
+# interface is missing (the phone unplugged) still counts as ON.
 function Get-StateText($r) {
     if ($r.Error) { return 'Error' }
+    $en = @($r.Queues | Where-Object { $_.Enabled }).Count
+    if ($en -gt 0 -and $en -lt @($r.Queues).Count) { return 'Mixed' }
     if ($r.Active) { return 'ON' }
     if ($r.Enabled) { return 'Enabled, not active' }
     return 'OFF'
@@ -469,16 +496,70 @@ function Get-AgentFtStatus($r) {
     return & $s 'Warn' 'NOT loaded' 'Agent flowtable: NOT loaded (LAN <-> agent runs through the CPU - check: logread | grep agent-offload)'
 }
 
+# The router's internet source, from UPLINK: $null on devices without a backup WAN, else Kind (WAN,
+# PHONE, DOWN), Text (the badge), Detail and Level (Ok, Warn, Error).
+function Get-UplinkStatus($r) {
+    $u = $r.Uplink
+    if (-not $u) { return $null }
+    $s = { param($kind, $level, $text, $detail) [pscustomobject]@{ Kind = $kind; Level = $level; Text = $text; Detail = $detail } }
+    $phone = if ($u.PhoneUp) { 'phone standby' } else { 'phone not connected' }
+    if ($u.Dev -eq '-' -or -not $u.Net) {
+        $why = if ($u.Dev -eq '-') { 'no route to the internet' } else { "no reply from 1.1.1.1 via $($u.Dev)" }
+        return & $s 'DOWN' 'Error' 'Internet: DOWN' "$why, $phone"
+    }
+    if ($u.PhoneDev -and $u.Dev -eq $u.PhoneDev) {
+        $why = if ($u.Failover) { 'watchdog failover active (WAN not answering)' } else { 'WAN link down, using the phone route' }
+        return & $s 'PHONE' 'Warn' "Internet: PHONE ($($u.Dev))" $why
+    }
+    return & $s 'WAN' 'Ok' "Internet: WAN ($($u.Dev))" $phone
+}
+
+# One line from the router's /cgi-bin/phonestat JSON, e.g. "Phone 85% > 34.1 C" (with arrows and a degree
+# sign); Warn when the battery is hot (>= 43 C) or low (< 20%) and not charging.
+function Get-PhoneSummary($p) {
+    if (-not $p) { return $null }
+    if (-not $p.ok) {
+        $st = if ($p.state) { " ($($p.state))" } else { '' }
+        return [pscustomobject]@{ Text = "Phone not reachable$st"; Warn = $false }
+    }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $rate = $null; if ($null -ne $p.rate_pph) { $rate = [double]$p.rate_pph }
+    $arrow = if ($null -ne $rate -and $rate -ge 0.5) { [char]0x25B2 } elseif ($null -ne $rate -and $rate -le -0.5) { [char]0x25BC } else { [char]0x25B6 }
+    $text = "Phone $($p.level)% $arrow"
+    if ($null -ne $rate -and [math]::Abs($rate) -ge 0.5) { $text += ' ' + $rate.ToString('+0.#;-0.#', $inv) + ' %/h' }
+    if ($null -ne $p.temp_c) { $text += ' ' + ([double]$p.temp_c).ToString('0.#', $inv) + " $([char]0xB0)C" }
+    $charging = ($p.status -eq 2) -or ($p.status -eq 5) -or ($null -ne $p.current_ma -and [double]$p.current_ma -gt 0)
+    $warn = $false
+    if ($null -ne $p.temp_c -and [double]$p.temp_c -ge 43) { $warn = $true; $text += ' - hot' }
+    if ($null -ne $p.level -and [int]$p.level -lt 20 -and -not $charging) { $warn = $true; $text += ' - battery low' }
+    return [pscustomobject]@{ Text = $text; Warn = $warn }
+}
+
+# http://<address>/<path> (IPv6 addresses in brackets).
+function Get-DeviceUrl($d, [string]$Path) {
+    $a = "$($d.Address)"
+    if ($a -match ':' -and $a -notmatch '^\[') { $a = "[$a]" }
+    return "http://$a/$Path"
+}
+
 function Format-Status($r) {
     $head = "$($r.Device.Name) [$($r.Device.Address)]: $(Get-StateText $r)"
     if ($r.Active -and -not $r.Error) { $limits = Get-LimitText $r; if ($limits) { $head += " ($limits)" } }
     $lines = @($head)
     if ($r.Error) { $lines += "  $($r.Error)" }
+    if ((Get-StateText $r) -eq 'Mixed') {
+        $on = @($r.Queues | Where-Object { $_.Enabled } | ForEach-Object Section) -join ', '
+        $off = @($r.Queues | Where-Object { -not $_.Enabled } | ForEach-Object Section) -join ', '
+        $lines += "  mixed: enabled $on, disabled $off - click On or Off to switch them all the same way"
+    }
     if ($r.Enabled -and -not $r.Active -and -not $r.Error) {
         $lines += '  (qdisc may not be cake, or SQM failed to start - check: logread | grep SQM)'
     }
     foreach ($q in $r.Queues) {
-        $lines += "  queue {0,-14} iface {1,-12} enabled={2} qdisc={3} cake active={4} down={5} up={6} rtt={7}" -f $q.Section, $q.Interface, [int]$q.Enabled, $q.Qdisc, [int]$q.Active, (Format-Rate $q.Download), (Format-Rate $q.Upload), ((@("$($q.Rtt)" -split ',' | ForEach-Object { Format-OneRtt $_ } | Select-Object -Unique)) -join ' / ')
+        $line = "  queue {0,-14} iface {1,-12} enabled={2} qdisc={3} cake active={4} down={5} up={6} rtt={7}" -f $q.Section, $q.Interface, [int]$q.Enabled, $q.Qdisc, [int]$q.Active, (Format-Rate $q.Download), (Format-Rate $q.Upload), ((@("$($q.Rtt)" -split ',' | ForEach-Object { Format-OneRtt $_ } | Select-Object -Unique)) -join ' / ')
+        # The phone's queue can't be active while the phone is unplugged; that's not a problem.
+        if ($r.Uplink -and $r.Uplink.PhoneDev -and $q.Interface -eq $r.Uplink.PhoneDev -and -not $r.Uplink.PhoneUp) { $line += '  (phone: not connected)' }
+        $lines += $line
     }
     if ($r.Steering) { $lines += "  packet steering: $(Get-SteeringText $r)" }
     $o = $r.Offload
@@ -490,6 +571,9 @@ function Format-Status($r) {
     }
     $ag = Get-AgentFtStatus $r
     if ($ag) { $lines += "  $($ag.Text)" }
+    $up = Get-UplinkStatus $r
+    if ($up) { $lines += "  $($up.Text), $($up.Detail)" }
+    foreach ($l in @($r.PhoneLog)) { if ($l) { $lines += "  phone-failover: $l" } }
     return $lines -join "`r`n"
 }
 
@@ -616,14 +700,14 @@ function Show-Gui {
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "CAKE Switch $AppVersion"
-    $form.ClientSize = New-Object System.Drawing.Size(1140, 392)
+    $form.ClientSize = New-Object System.Drawing.Size(1140, 424)
     # Wide enough for the button row and the "Start with Windows" box (about x=810).
-    $form.MinimumSize = New-Object System.Drawing.Size(1000, 330)
+    $form.MinimumSize = New-Object System.Drawing.Size(1000, 362)
     $form.StartPosition = 'CenterScreen'
     $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
     $grid = New-Object System.Windows.Forms.DataGridView
-    $grid.Location = New-Object System.Drawing.Point(12, 12)
+    $grid.Location = New-Object System.Drawing.Point(12, 44)
     $grid.Size = New-Object System.Drawing.Size(1116, 250)
     $grid.Anchor = 'Top, Bottom, Left, Right'
     $grid.AllowUserToAddRows = $false
@@ -649,8 +733,40 @@ function Show-Gui {
     $boldFont = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
     $grid.Columns['Status'].DefaultCellStyle.Font = $boldFont
 
+    # Header row (only on a router with a backup WAN / phone status page): the internet source badge,
+    # the Phone status button and the phone's battery line.
+    $badge = New-Object System.Windows.Forms.Label
+    $badge.Location = New-Object System.Drawing.Point(12, 9)
+    $badge.Size = New-Object System.Drawing.Size(250, 26)
+    $badge.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $badge.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+    $badge.ForeColor = [System.Drawing.Color]::White
+    $badge.Visible = $false
+    $badgeTip = New-Object System.Windows.Forms.ToolTip
+    $phoneBtn = New-Object System.Windows.Forms.Button
+    $phoneBtn.Text = 'Phone status'
+    $phoneBtn.Location = New-Object System.Drawing.Point(272, 7)
+    $phoneBtn.Size = New-Object System.Drawing.Size(110, 30)
+    $phoneBtn.Visible = $false
+    $phoneLabel = New-Object System.Windows.Forms.Label
+    $phoneLabel.Location = New-Object System.Drawing.Point(392, 9)
+    $phoneLabel.Size = New-Object System.Drawing.Size(736, 26)
+    $phoneLabel.Anchor = 'Top, Left, Right'
+    $phoneLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $phoneLabel.AutoEllipsis = $true
+    $UplinkColors = @{
+        WAN   = [System.Drawing.Color]::FromArgb(0, 128, 0)
+        PHONE = [System.Drawing.Color]::FromArgb(230, 140, 0)
+        DOWN  = [System.Drawing.Color]::FromArgb(200, 0, 0)
+        ''    = [System.Drawing.Color]::FromArgb(128, 128, 128)
+    }
+    # The router's phone status page (http://<address>/cgi-bin/phonestat) is read from this PC.
+    Add-Type -AssemblyName System.Net.Http
+    $http = New-Object System.Net.Http.HttpClient
+    $http.Timeout = [TimeSpan]::FromSeconds(5)
+
     $info = New-Object System.Windows.Forms.Label
-    $info.Location = New-Object System.Drawing.Point(12, 268)
+    $info.Location = New-Object System.Drawing.Point(12, 300)
     $info.Size = New-Object System.Drawing.Size(1116, 34)
     $info.Anchor = 'Bottom, Left, Right'
     $info.ForeColor = [System.Drawing.Color]::DimGray
@@ -662,7 +778,7 @@ function Show-Gui {
                      @('Add', 'Add device'), @('Remove', 'Remove'), @('Key', 'Setup SSH key'))) {
         $btn = New-Object System.Windows.Forms.Button
         $btn.Text = $b[1]
-        $btn.Location = New-Object System.Drawing.Point($x, 314)
+        $btn.Location = New-Object System.Drawing.Point($x, 346)
         $btn.Size = New-Object System.Drawing.Size(100, 32)
         $btn.Anchor = 'Bottom, Left'
         $form.Controls.Add($btn)
@@ -674,14 +790,14 @@ function Show-Gui {
     $autoBox = New-Object System.Windows.Forms.CheckBox
     $autoBox.Text = 'Start with Windows'
     $autoBox.AutoSize = $true
-    $autoBox.Location = New-Object System.Drawing.Point(($x + 6), 310)
+    $autoBox.Location = New-Object System.Drawing.Point(($x + 6), 342)
     $autoBox.Anchor = 'Bottom, Left'
     $form.Controls.Add($autoBox)
     (New-Object System.Windows.Forms.ToolTip).SetToolTip($autoBox, 'Start CAKE Switch when you sign in to Windows, minimized to the tray.')
     $offloadBox = New-Object System.Windows.Forms.CheckBox
     $offloadBox.Text = 'Turn offloading off with CAKE'
     $offloadBox.AutoSize = $true
-    $offloadBox.Location = New-Object System.Drawing.Point(($x + 6), 332)
+    $offloadBox.Location = New-Object System.Drawing.Point(($x + 6), 364)
     $offloadBox.Anchor = 'Bottom, Left'
     $offloadBox.Checked = [bool]$Config.ManageOffload
     $form.Controls.Add($offloadBox)
@@ -699,12 +815,12 @@ function Show-Gui {
     $intervalLabel = New-Object System.Windows.Forms.Label
     $intervalLabel.Text = 'Check for changes:'
     $intervalLabel.AutoSize = $true
-    $intervalLabel.Location = New-Object System.Drawing.Point(12, 362)
+    $intervalLabel.Location = New-Object System.Drawing.Point(12, 394)
     $intervalLabel.Anchor = 'Bottom, Left'
     $form.Controls.Add($intervalLabel)
     $intervalBox = New-Object System.Windows.Forms.ComboBox
     $intervalBox.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-    $intervalBox.Location = New-Object System.Drawing.Point(130, 358)
+    $intervalBox.Location = New-Object System.Drawing.Point(130, 390)
     $intervalBox.Size = New-Object System.Drawing.Size(120, 24)
     $intervalBox.Anchor = 'Bottom, Left'
     foreach ($c in $intervalChoices) { [void]$intervalBox.Items.Add($c[1]) }
@@ -713,7 +829,7 @@ function Show-Gui {
     $intervalNote.Text = 'Pointing at the tray icon (or opening its menu or this window) always checks right away.'
     $intervalNote.AutoSize = $true
     $intervalNote.ForeColor = [System.Drawing.Color]::DimGray
-    $intervalNote.Location = New-Object System.Drawing.Point(262, 362)
+    $intervalNote.Location = New-Object System.Drawing.Point(262, 394)
     $intervalNote.Anchor = 'Bottom, Left'
     $form.Controls.Add($intervalNote)
 
@@ -727,7 +843,10 @@ function Show-Gui {
         $i = $grid.Rows.Add($d.Name, $d.Address, $d.User, "$($d.Port)", $d.Interface, '', '', '', '', '')
         # Job = running ssh job; Next = action clicked while busy, started when the job finishes.
         # State = last result (ON / OFF / Error / Enabled, not active), or Working while switching.
-        $grid.Rows[$i].Tag = [pscustomobject]@{ Job = $null; Next = $null; Details = ''; State = ''; Limits = ''; AgentFt = $null; CheckedAt = [datetime]::MinValue }
+        # Uplink = last Get-UplinkStatus; PhoneTask = running phonestat request; Phone = its last answer;
+        # HasPhone = the device has a phone status page (once seen, the button stays).
+        $grid.Rows[$i].Tag = [pscustomobject]@{ Job = $null; Next = $null; Details = ''; State = ''; Limits = ''; AgentFt = $null
+                                                Uplink = $null; PhoneTask = $null; Phone = $null; HasPhone = $false; CheckedAt = [datetime]::MinValue }
         return $grid.Rows[$i]
     }
 
@@ -766,7 +885,65 @@ function Show-Gui {
         if ($grid.Columns['AgentFt'].Visible -ne $show) { $grid.Columns['AgentFt'].Visible = $show }
     }
 
+    # Ask the device for /cgi-bin/phonestat in the background (finished in Update-PhoneRow).
+    function Start-PhoneCheck($row, $d) {
+        if ($row.Tag.PhoneTask -or -not $d.Address) { return }
+        try { $row.Tag.PhoneTask = $http.GetStringAsync((Get-DeviceUrl $d 'cgi-bin/phonestat')) } catch { $row.Tag.PhoneTask = $null }
+    }
+
+    function Update-PhoneRow($row) {
+        $t = $row.Tag.PhoneTask
+        if (-not $t -or -not $t.IsCompleted) { return }
+        $row.Tag.PhoneTask = $null
+        $p = $null
+        if ($t.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+            try { $j = $t.Result | ConvertFrom-Json; if ($null -ne $j.ok) { $p = $j } } catch { }
+        } else { $null = $t.Exception }   # observe the error (404 on an AP, timeout)
+        $row.Tag.Phone = $p
+        if ($p) { $row.Tag.HasPhone = $true }
+    }
+
+    function Open-PhoneStatus {
+        $row = Get-HeaderRow 'Phone'
+        if ($row) { Start-Process (Get-DeviceUrl (Get-RowDevice $row) 'phone.html') }
+    }
+
+    # The row the header shows: the first one with a backup WAN (Uplink) or with a phone page (Phone).
+    function Get-HeaderRow([string]$What) {
+        foreach ($row in $grid.Rows) {
+            if (-not $row.Tag) { continue }
+            if ($What -eq 'Phone' -and $row.Tag.HasPhone) { return $row }
+            if ($What -eq 'Uplink' -and $row.Tag.Uplink) { return $row }
+        }
+        return $null
+    }
+
+    function Update-Header {
+        $ur = Get-HeaderRow 'Uplink'
+        if ($ur) {
+            $u = $ur.Tag.Uplink
+            $text = $u.Text; $kind = $u.Kind; $tip = "$($u.Text): $($u.Detail)"
+            if ("$($ur.Tag.State)" -eq 'Error') { $text = 'Internet: ? (router not reachable)'; $kind = ''; $tip = 'The last check of the router failed.' }
+            if ($badge.Text -ne $text) { $badge.Text = $text }
+            if ($badge.BackColor -ne $UplinkColors[$kind]) { $badge.BackColor = $UplinkColors[$kind] }
+            if ($badge.Tag -ne $tip) { $badge.Tag = $tip; $badgeTip.SetToolTip($badge, $tip) }
+        }
+        if ($badge.Visible -ne [bool]$ur) { $badge.Visible = [bool]$ur }
+        $pr = Get-HeaderRow 'Phone'
+        if ($phoneBtn.Visible -ne [bool]$pr) { $phoneBtn.Visible = [bool]$pr }
+        $ptext = ''; $pwarn = $false
+        if ($pr) {
+            $sum = Get-PhoneSummary $pr.Tag.Phone
+            if ($sum) { $ptext = $sum.Text; $pwarn = $sum.Warn } else { $ptext = 'Phone status page not answering' }
+        }
+        if ($ur -and $ur.Tag.Uplink.Detail) { $ptext = if ($ptext) { "$ptext     ($($ur.Tag.Uplink.Detail))" } else { "($($ur.Tag.Uplink.Detail))" } }
+        if ($phoneLabel.Text -ne $ptext) { $phoneLabel.Text = $ptext }
+        $pc = if ($pwarn) { $StateColors.Error } else { [System.Drawing.SystemColors]::ControlText }
+        if ($phoneLabel.ForeColor -ne $pc) { $phoneLabel.ForeColor = $pc; $phoneLabel.Font = $(if ($pwarn) { $boldFont } else { $form.Font }) }
+    }
+
     function Start-Row($row, [string]$verb, [switch]$Quiet) {
+        Start-PhoneCheck $row (Get-RowDevice $row)
         if ($row.Tag.Job) { if (-not $Quiet) { $row.Tag.Next = $verb }; return }
         $d = Get-RowDevice $row
         # Quiet = background status check: keep showing the last status instead of 'Working...'.
@@ -787,6 +964,7 @@ function Show-Gui {
     $timer.Interval = 200
     $timer.Add_Tick({
         foreach ($row in $grid.Rows) {
+            try { Update-PhoneRow $row } catch { }
             $job = $row.Tag.Job
             if (-not $job -or -not (Test-CakeJobDone $job)) { continue }
             $row.Tag.Job = $null
@@ -796,7 +974,7 @@ function Show-Gui {
                 $state = Get-StateText $r
                 $limits = if ($state -eq 'ON') { Get-LimitText $r } else { '' }
                 $row.Tag.Limits = $limits
-                $text = if ($r.Error) { "Error: $($r.Error)" } elseif ($state -eq 'ON') { if ($limits) { "CAKE is ON ($limits)" } else { 'CAKE is ON' } } elseif ($state -eq 'OFF') { 'CAKE is OFF' } else { $state }
+                $text = if ($r.Error) { "Error: $($r.Error)" } elseif ($state -eq 'ON') { if ($limits) { "CAKE is ON ($limits)" } else { 'CAKE is ON' } } elseif ($state -eq 'OFF') { 'CAKE is OFF' } elseif ($state -eq 'Mixed') { 'CAKE is MIXED (some queues on, some off) - click On or Off' } else { $state }
                 $color = switch ($state) {
                     'ON' { $StateColors.ON }
                     'OFF' { $StateColors.OFF }
@@ -817,6 +995,7 @@ function Show-Gui {
                         $cell.ToolTipText = $ag.Text
                         Set-CellLevel $cell $ag.Level
                     } else { $cell.Value = ''; $cell.ToolTipText = ''; Set-CellLevel $cell '' }
+                    $row.Tag.Uplink = Get-UplinkStatus $r
                 }
                 $row.Tag.State = $state
                 $row.Tag.CheckedAt = Get-Date
@@ -832,6 +1011,7 @@ function Show-Gui {
             }
         }
         try { Update-AgentFtColumn } catch { }
+        try { Update-Header } catch { }
         try { Update-Tray } catch { }
         try { if ($showEvent.WaitOne(0)) { Show-Window } } catch { }
     })
@@ -974,23 +1154,27 @@ function Show-Gui {
         $row = Get-MainRow
         $name = ''; $state = ''
         if ($row) { $name = "$($row.Cells['Name'].Value)".Trim(); $state = "$($row.Tag.State)" }
-        $key = switch ($state) { 'ON' { 'ON' } 'OFF' { 'OFF' } 'Error' { 'Error' } 'Enabled, not active' { 'Error' } default { 'Unknown' } }
+        $key = switch ($state) { 'ON' { 'ON' } 'OFF' { 'OFF' } 'Error' { 'Error' } 'Enabled, not active' { 'Error' } 'Mixed' { 'Error' } default { 'Unknown' } }
         # Runs every 200 ms (status timer), so the "?" appears on time without a timer of its own.
         if ($key -ne 'Unknown' -and ((Get-Date) - $row.Tag.CheckedAt).TotalSeconds -ge $StaleSeconds) { $key = $key + '?' }
-        # Several lines; NotifyIcon.Text allows at most 63 characters in total.
-        $tip = if (-not $row) { 'CAKE Switch - no devices' } else {
+        # Several lines; NotifyIcon.Text allows at most 63 characters in total. Dropped first when it's
+        # too long: the click hint, then the limits.
+        $net = if ($row -and $row.Tag.Uplink) { "$($row.Tag.Uplink.Text)" } else { '' }
+        $head = ''; $lim = ''; $hint = ''
+        if (-not $row) { $head = 'CAKE Switch - no devices' } else {
             switch ($state) {
-                'ON' {
-                    $lim = "$($row.Tag.Limits)"
-                    if ($lim) { "${name}: CAKE ON`n$lim`nClick to turn off" } else { "${name}: CAKE ON`nClick to turn off" }
-                }
-                'OFF' { "${name}: CAKE OFF`nClick to turn on" }
-                'Working' { "${name}: switching..." }
-                '' { "${name}: checking..." }
-                default { "${name}: $state`nClick to open the window" }
+                'ON' { $head = "${name}: CAKE ON"; $lim = "$($row.Tag.Limits)"; $hint = 'Click to turn off' }
+                'OFF' { $head = "${name}: CAKE OFF"; $hint = 'Click to turn on' }
+                'Working' { $head = "${name}: switching..." }
+                '' { $head = "${name}: checking..." }
+                'Mixed' { $head = "${name}: CAKE MIXED"; $hint = 'Click to open the window' }
+                default { $head = "${name}: $state"; $hint = 'Click to open the window' }
             }
         }
-        if ($tip.Length -gt 63) { $tip = ($tip -replace "`nClick to turn (on|off)", '') }
+        $join = { param($parts) (@($parts | Where-Object { $_ }) -join "`n") }
+        $tip = & $join @($head, $net, $lim, $hint)
+        if ($tip.Length -gt 63) { $tip = & $join @($head, $net, $lim) }
+        if ($tip.Length -gt 63) { $tip = & $join @($head, $net) }
         if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
         if ($ui.TrayKey -eq "$key|$tip") { return }
         $ui.TrayKey = "$key|$tip"
@@ -1028,7 +1212,7 @@ function Show-Gui {
         if ($ui.Done) { return }
         $ui.Done = $true
         $ui.Exiting = $true
-        $timer.Stop(); $poll.Stop()
+        $timer.Stop(); $poll.Stop(); $uplinkPoll.Stop()
         $notify.Visible = $false
         $notify.Dispose()
         try { $form.Close() } catch { }
@@ -1050,6 +1234,7 @@ function Show-Gui {
     $miOn = $menu.Items.Add('Turn on')
     $miOff = $menu.Items.Add('Turn off')
     $miRefresh = $menu.Items.Add('Refresh')
+    $miPhone = $menu.Items.Add('Phone status')
     [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $miAuto = New-Object System.Windows.Forms.ToolStripMenuItem -ArgumentList 'Start with Windows'
     [void]$menu.Items.Add($miAuto)
@@ -1062,6 +1247,7 @@ function Show-Gui {
             $miOn.Text = if ($name) { "Turn on ($name)" } else { 'Turn on' }
             $miOff.Text = if ($name) { "Turn off ($name)" } else { 'Turn off' }
             foreach ($mi in @($miOn, $miOff, $miRefresh)) { $mi.Enabled = [bool]$row }
+            $miPhone.Visible = [bool](Get-HeaderRow 'Phone')
             Sync-Autostart
         }
     })
@@ -1071,6 +1257,8 @@ function Show-Gui {
     $miOff.Add_Click({ Invoke-Safe { Start-Main 'off' } })
     $miRefresh.Add_Click({ Invoke-Safe { Start-Main 'status' } })
     $miOpen.Add_Click({ Invoke-Safe { Show-Window } })
+    $miPhone.Add_Click({ Invoke-Safe { Open-PhoneStatus } })
+    $phoneBtn.Add_Click({ Invoke-Safe { Open-PhoneStatus } })
     $miExit.Add_Click({ Invoke-Safe { Exit-App } })
     $notify.ContextMenuStrip = $menu
     # Left-click switches the main device: ON -> off, OFF -> on. While its state is unknown or an
@@ -1112,13 +1300,24 @@ function Show-Gui {
             Set-CheckInterval $sec
         }
     })
+    # A failover should show up without a manual Refresh: while the background check is off or slower
+    # than 30 s, routers with a backup WAN are still re-checked every 30 s.
+    $uplinkPoll = New-Object System.Windows.Forms.Timer
+    $uplinkPoll.Interval = 30000
+    $uplinkPoll.Add_Tick({
+        try {
+            $ci = [int]$Config.CheckInterval
+            if ($ci -gt 0 -and $ci -le 30) { return }
+            foreach ($row in $grid.Rows) { if ($row.Tag.Uplink -and (Get-RowDevice $row).Address) { Start-Row $row 'status' -Quiet } }
+        } catch { }
+    })
     $notify.Add_MouseMove({
         try { if (((Get-Date) - $ui.LastCheck).TotalSeconds -ge 3) { Update-Quietly } } catch { }
     })
     $menu.Add_Opening({ try { Update-Quietly } catch { } })
 
     foreach ($d in $Config.Devices) { [void](Add-DeviceRow $d) }
-    $form.Controls.AddRange(@($grid, $info))
+    $form.Controls.AddRange(@($badge, $phoneBtn, $phoneLabel, $grid, $info))
     $form.Add_Shown({ try { $grid.ClearSelection() } catch { } })
     # Minimising or closing the window only hides it; the app keeps running in the tray until Exit.
     $form.Add_Resize({
@@ -1152,6 +1351,7 @@ function Show-Gui {
     foreach ($r in $grid.Rows) { Start-Row $r 'status' }
     $timer.Start()
     Set-CheckInterval ([int]$Config.CheckInterval)
+    $uplinkPoll.Start()
     Update-Tray
     $notify.Visible = $true
     # An ApplicationContext (instead of ShowDialog) lets the window be hidden without ending the app.
