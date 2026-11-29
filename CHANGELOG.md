@@ -8,7 +8,7 @@ For a router with a backup internet link: a phone on USB tethering (netifd inter
 - **Phone status** button (and tray menu item) that opens `http://<router>/phone.html`, with a line next to it from `/cgi-bin/phonestat`: battery %, trend, temperature, in orange when the battery is hot (43 °C or more) or below 20 % and not charging. Only shown for a device that has that page.
 - New **MIXED** state when some SQM queues are enabled and others aren't (e.g. after a change in LuCI). One click of On or Off brings them into line.
 - The phone's queue while the phone is unplugged shows as *phone: not connected* in the details, not as a problem; CAKE still counts as ON.
-- Unchanged: with an empty Interface, On and Off switch all SQM queues of the device together (here lan1 and the phone).
+- Unchanged: with an empty Interface, On and Off switch all SQM queues of the device together (here lan1 and the phone). The empty Interface cell now shows which ones, in grey, e.g. *all: lan1, usb0* (the saved value stays empty).
 
 ## 1.10.0 (2026-11-16, not released separately: included in 1.11.0)
 

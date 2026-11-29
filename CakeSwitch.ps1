@@ -846,7 +846,7 @@ function Show-Gui {
         # Uplink = last Get-UplinkStatus; PhoneTask = running phonestat request; Phone = its last answer;
         # HasPhone = the device has a phone status page (once seen, the button stays).
         $grid.Rows[$i].Tag = [pscustomobject]@{ Job = $null; Next = $null; Details = ''; State = ''; Limits = ''; AgentFt = $null
-                                                Uplink = $null; PhoneTask = $null; Phone = $null; HasPhone = $false; CheckedAt = [datetime]::MinValue }
+                                                Uplink = $null; PhoneTask = $null; Phone = $null; HasPhone = $false; QueueIfaces = ''; CheckedAt = [datetime]::MinValue }
         return $grid.Rows[$i]
     }
 
@@ -996,6 +996,8 @@ function Show-Gui {
                         Set-CellLevel $cell $ag.Level
                     } else { $cell.Value = ''; $cell.ToolTipText = ''; Set-CellLevel $cell '' }
                     $row.Tag.Uplink = Get-UplinkStatus $r
+                    $ifs = @($r.Queues | ForEach-Object { $_.Interface } | Where-Object { $_ -and $_ -ne '-' } | Select-Object -Unique) -join ', '
+                    if ($row.Tag.QueueIfaces -ne $ifs) { $row.Tag.QueueIfaces = $ifs; $grid.InvalidateCell($row.Cells['Interface']) }
                 }
                 $row.Tag.State = $state
                 $row.Tag.CheckedAt = Get-Date
@@ -1016,6 +1018,25 @@ function Show-Gui {
         try { if ($showEvent.WaitOne(0)) { Show-Window } } catch { }
     })
 
+    # An empty Interface (= switch all SQM queues) shows which interfaces that is, e.g. "all: lan1, usb0",
+    # in grey. Only the display: the saved value stays empty, and editing starts from the empty value.
+    $grid.Add_CellFormatting({
+        param($s, $e)
+        try {
+            if ($e.RowIndex -lt 0 -or $grid.Columns[$e.ColumnIndex].Name -ne 'Interface' -or "$($e.Value)".Trim()) { return }
+            $tag = $grid.Rows[$e.RowIndex].Tag
+            $e.Value = if ($tag -and $tag.QueueIfaces) { "all: $($tag.QueueIfaces)" } else { 'all' }
+            $e.CellStyle.ForeColor = [System.Drawing.Color]::Gray
+            $e.FormattingApplied = $true
+        } catch { }
+    })
+    $grid.Add_EditingControlShowing({
+        param($s, $e)
+        try {
+            $c = $grid.CurrentCell
+            if ($c -and $grid.Columns[$c.ColumnIndex].Name -eq 'Interface' -and -not "$($c.Value)".Trim()) { $e.Control.Text = '' }
+        } catch { }
+    })
     $grid.Add_CellValidating({
         param($s, $e)
         # Also fires whenever the current cell changes or the grid loses focus; only check real edits.
