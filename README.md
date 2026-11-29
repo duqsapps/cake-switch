@@ -41,7 +41,7 @@ Download **`CakeSwitch-Setup-<version>.exe`** from the [Releases](../../releases
 - The installed app keeps its device list per user, in `%APPDATA%\CAKE Switch\cake-switch.json`. To keep a list you already have, copy your old `cake-switch.json` there.
 - The setup program isn't code-signed, so Windows SmartScreen may warn about an unknown publisher: click *More info > Run anyway*.
 - Uninstalling removes the app, its shortcuts and your "Start with Windows" entry. The device list in `%APPDATA%` is kept.
-- To build the setup program yourself: install NSIS 3 and run `makensis installer\CakeSwitch.nsi` (also works on Linux). The version comes from `$AppVersion` in `CakeSwitch.ps1`; `CakeSwitch.cmd -Action Version` prints it, and the window title shows it.
+- To build the setup program yourself: install NSIS 3 and run `build.cmd`, or `makensis installer\CakeSwitch.nsi`, which also works on Linux. The version comes from `$AppVersion` in `CakeSwitch.ps1`; `CakeSwitch.cmd -Action Version` prints it, and the window title shows it.
 
 You can also run it without installing, straight from this folder, as described below.
 
