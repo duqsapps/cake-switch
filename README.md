@@ -61,7 +61,8 @@ The window shows one row per OpenWrt device, with **Name, IP address, User, Port
 - **Change an IP address (or anything else) at any time**: double-click the cell (or select it and press F2), type, and press Enter. The change is saved right away, and the device's status is re-read.
 - **Add device / Remove**: manage the list. Removing a device only removes it from the list; nothing changes on the device.
 - **On / Off** act on the selected row(s). Ctrl-click or Shift-click to switch several devices at once. Devices are contacted in parallel, so an offline AP doesn't hold up the others.
-- **Interface**: leave it empty to switch every SQM queue on that device. Set it (e.g. `pppoe-wan` on the router, `br-lan` or `eth0` on an AP) to switch only that queue.
+- **Interface**: leave it empty to switch every SQM queue on that device together, e.g. the WAN queue and a backup link's queue (see *Backup internet link* below). Set it (e.g. `pppoe-wan` on the router, `br-lan` or `eth0` on an AP) to switch only that queue.
+- **MIXED** in the Status column means some of the device's queues are enabled and others aren't (e.g. after a change in LuCI). Click On or Off to switch them all the same way.
 - Double-click a **Status** cell to see details (queues, interfaces, qdisc, errors).
 
 Each access point needs `luci-app-sqm` installed and an SQM queue configured on it, just like the router.
@@ -74,7 +75,7 @@ While the app runs, a dot in the notification area (next to the clock) shows the
 |---|---|
 | Blue | CAKE is ON |
 | Grey | CAKE is OFF |
-| Orange | Error, or SQM enabled but CAKE not active |
+| Orange | Error, MIXED (some queues on, some off), or SQM enabled but CAKE not active |
 | Grey ring (hollow) | Checking or switching |
 | Dot with a white **?** | The last state shown, not checked in the last 15 seconds. Point at the dot to check again. |
 
@@ -130,6 +131,20 @@ The status is then read back with `uci` and `tc qdisc show`, so "ON" means a `ca
 Flow offloading (*Network → Firewall → Routing/NAT Offloading* in LuCI) lets traffic skip the queues, so CAKE can't shape it. Before turning CAKE on, the current `flow_offloading` and `flow_offloading_hw` settings of `firewall.@defaults[0]` are saved to `/etc/cake-switch.offload` on the device and both are set to 0 (then `uci commit firewall` and a firewall reload). Turning CAKE off turns back on only what it turned off, and only if it is still off, so a change you made in the meantime (e.g. in LuCI) is kept. Then it deletes the file. Because the file is on the device, it works the same from every PC. Devices without a firewall config (e.g. dumb APs) are left alone. To leave offloading alone, untick **Turn offloading off with CAKE** in the window (ticked by default; one setting for all devices). Turning CAKE off still undoes an earlier switch-off. `Status` shows the current and the saved offloading settings.
 
 **Agent flowtable** (optional, router-side): if the device has an fw4 include `firewall.agent_offload` with `/etc/agent-offload.sh`, which loads a separate hardware-offload flowtable `ft_agent` (for LAN traffic that shouldn't go through CAKE) while global offloading is off, the window shows an **Agent flowtable** column next to **Global flow offloading**, read after the firewall reload: *active* (`ft_agent` loaded), *not needed* (global offloading is on), **NOT loaded** (that traffic runs through the CPU; check `logread | grep agent-offload`) or **conflict** (both flowtables loaded; the firewall reload failed). Hover the cell for the full text. The column only appears when a device has it.
+
+## Backup internet link (phone)
+
+On a router with a netifd interface named `phone` (e.g. a phone on USB tethering, with its own SQM queue on `usb0`), the window shows a badge at the top, and the tray tooltip shows the same line:
+
+- **Internet: WAN (lan1)** (green): the router uses the normal WAN. Hover the badge to see whether the phone is on standby or not connected.
+- **Internet: PHONE (usb0)** (amber): the internet goes through the phone, because a failover watchdog added a `default ... metric 5` route via the phone or the WAN link is down.
+- **Internet: DOWN** (red): no route to 1.1.1.1, or it doesn't answer a ping.
+
+It comes from `ip route get 1.1.1.1`, `ip route show default metric 5`, `ifstatus phone` and one ping, in the same SSH call as the status. The details also show the last lines of `logread -e phone-failover`. While *Check for changes* is off or slower than 30 seconds, a router like this is still re-checked every 30 seconds, so a failover shows up on its own.
+
+If the router answers `http://<address>/cgi-bin/phonestat` with JSON, a **Phone status** button (also in the tray menu) opens `http://<address>/phone.html`. Next to it is a line with the phone's battery level, trend and temperature, in orange when the battery is 43 °C or hotter, or below 20 % and not charging.
+
+With CAKE on and the phone unplugged, the phone's queue is enabled but can't be active. The details show it as *phone: not connected*, and the device still counts as ON. When the phone comes back, SQM's hotplug starts its queue.
 
 ## Troubleshooting
 
